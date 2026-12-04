@@ -1,268 +1,97 @@
 % Updated Code with Thomas Edler's ESP32 Board & 3D printed cover.
-% PPG heart rate monitor (script version) -- LED on D32, photoresistor on D34
-duration_s = 60;     % how long to record, in seconds
-logName = ['hr_log_' datestr(now,'yyyymmdd_HHMMSS')]; %#ok<TNOW1,DATST>
-
-%% ---------------- Configuration ----------------
-cfg.ledPin     = 'D32';
-cfg.adcPin     = 'D34';
-cfg.fsOut      = 40;        % Hz, uniform rate after resampling
-cfg.winSec     = 10;        % analysis window length
-cfg.updateSec  = 1;         % how often to re-estimate HR
-cfg.bandHz     = [0.7 3.5]; % 42-210 bpm
-cfg.minFs      = 30;        % reject if raw sampling slower than this (Hz)
-cfg.maxGapSec  = 0.15;      % reject if any gap between samples is longer
-cfg.adcLow     = 0.03;      % V
-cfg.adcHigh    = 3.10;      % V
-cfg.fingerFrac = 0.10;      % finger present if mean moves >10% from baseline
-cfg.minACrms   = 0.0005;    % V, minimum pulsatile amplitude
-cfg.minSpec    = 0.35;      % spectral purity threshold
-cfg.maxIbiCV   = 0.20;      % beat-to-beat interval variation limit
-cfg.maxHrDiff  = 6;         % bpm, FFT vs peak-detection disagreement limit
-cfg.minBeats   = 6;
-cfg.hrRange    = [40 200];
-cfg.viewSec    = 30;        % live view width; untick "Follow live" to scroll back
-
-%% ---------------- Connect ----------------
+% Setup LED on Pin D32 
+% Setup Photo-resistor on Pin D34
+% Setup DHT11 Sensor on Pin D25
+clc; clear; clear all;
 clear ESP32
+% Connect to the specific port in the parenthesis
 ESP32 = arduino("/dev/tty.usbserial-0001", "ESP32-WROOM-DevKitV1");
-writeDigitalPin(ESP32, cfg.ledPin, 1);
-pause(0.5);
+writeDigitalPin(ESP32, 'D32', 1);   % LED on
+pause(1);
 
-%% ---------------- Baseline (no finger) ----------------
-fprintf('Calibrating for 3 s. Keep the finger OFF the sensor...\n');
-cal = zeros(0,1); tc = tic;
-while toc(tc) < 3
-    cal(end+1,1) = readVoltage(ESP32, cfg.adcPin); %#ok<AGROW>
-end
-V0 = median(cal);
-fprintf('Baseline %.3f V, raw sample rate ~%.0f Hz\n', V0, numel(cal)/3);
-fprintf('Place your finger in the holder now.\n');
+% Keeps the RunTime to 60 seconds, Window to 10 Seconds, and frequency of
+% reading at 40
+runTime = 60;    
+window  = 10;    
+fs      = 40;    
+% Creates new file (one new file per run)
+stamp = datestr(now, 'yyyymmdd_HHMMSS');
+fid = fopen(['hr_log_' stamp '.csv'], 'w');
+fprintf(fid, 'time_s,hr_bpm,status\n');
 
-%% ---------------- Log file ----------------
-fid = fopen([logName '.csv'], 'w');
-fprintf(fid, ['time_s,hr_peak_bpm,hr_fft_bpm,valid,quality_score,finger,' ...
-              'mean_V,ac_rms_mV,spec_ratio,ibi_cv,n_beats,fs_eff_hz,hr_display_bpm,reason\n']);
+% Plotting the Heart Rate
+fig = figure;
+ax1 = subplot(2,1,1); hold(ax1, 'on');
+hPulse = plot(ax1, nan, nan, 'b');
+hPeaks = plot(ax1, nan, nan, 'rv', 'MarkerFaceColor', 'r');
+xlabel(ax1, 'Time (s)'); ylabel(ax1, 'Pulse signal (V)');
+ax2 = subplot(2,1,2); hold(ax2, 'on');
+hHR = plot(ax2, nan, nan, '-o', 'Color', [0 0.6 0], 'MarkerFaceColor', [0 0.6 0]);
+xlabel(ax2, 'Time (s)'); ylabel(ax2, 'HR (bpm)');
+ylim(ax2, [0 200]); xlim(ax2, [0 runTime]);
 
-%% ---------------- Figure ----------------
-fig = figure('Name','PPG Heart Rate Monitor','NumberTitle','off');
-setappdata(fig,'stop',false);
-uicontrol(fig,'Style','pushbutton','String','Stop','Units','normalized', ...
-    'Position',[0.89 0.01 0.1 0.05],'Callback',@(~,~) setappdata(fig,'stop',true));
-ax1 = subplot(2,1,1); hold(ax1,'on'); grid(ax1,'on');
-hSig = plot(ax1, nan, nan, 'b');
-hPk  = plot(ax1, nan, nan, 'rv', 'MarkerFaceColor','r');
-xlabel(ax1,'Time (s)'); ylabel(ax1,'Filtered signal (mV)');
-ax2 = subplot(2,1,2); hold(ax2,'on'); grid(ax2,'on');
-hHR  = plot(ax2, nan, nan, '-o', 'Color',[0 0.6 0], 'MarkerFaceColor',[0 0.6 0]);
-xlabel(ax2,'Time (s)'); ylabel(ax2,'HR (bpm)'); ylim(ax2, [0 cfg.hrRange(2)]);
-linkaxes([ax1 ax2], 'x');
-hFollow = uicontrol(fig,'Style','checkbox','String','Follow live','Value',1, ...
-    'Units','normalized','Position',[0.75 0.01 0.13 0.05]);
-histT = zeros(0,1); histY = zeros(0,1);
-pkT = zeros(0,1);   pkY = zeros(0,1);
-lastT = -inf; lastPk = -inf;
-
-%% ---------------- Acquire ----------------
-cap = 20000; t = zeros(cap,1); v = zeros(cap,1); n = 0;
-tHist = []; hrHist = []; validHist = [];
-nextUpdate = cfg.winSec;
+disp('Put your finger on the sensor and keep it still...');
+t = [];  v = [];  hrTimes = [];  hrValues = [];
+lastUpdate = 0;
 T0 = tic;
 
-while ishandle(fig) && ~getappdata(fig,'stop') && toc(T0) < duration_s
-    n = n + 1;
-    if n > cap, cap = 2*cap; t(cap) = 0; v(cap) = 0; end
-    v(n) = readVoltage(ESP32, cfg.adcPin);
-    t(n) = toc(T0);
+while toc(T0) < runTime && ishandle(fig)
+    v(end+1) = readVoltage(ESP32, 'D34');
+    t(end+1) = toc(T0);
 
-    if t(n) >= nextUpdate
-        nextUpdate = nextUpdate + cfg.updateSec;
-        i0 = find(t(1:n) >= t(n) - cfg.winSec, 1);
-        r  = analyzeWindow(t(i0:n), v(i0:n), V0, cfg);
+% Every second, Filter the last 10 seconds
+    if t(end) > window && t(end) - lastUpdate >= 1
+        lastUpdate = t(end);
 
-        if r.valid, hrShow = r.hrPeak; else, hrShow = 0; end
+        k  = t > t(end) - window;          % the last 10 seconds
+        tk = t(k);  vk = v(k);
+        tt = tk(1):1/fs:tk(end);           % evenly spaced times
+        vv = interp1(tk, vk, tt);
 
-        fprintf(fid, '%.2f,%.1f,%.1f,%d,%.0f,%d,%.4f,%.2f,%.3f,%.3f,%d,%.1f,%.1f,"%s"\n', ...
-            t(n), r.hrPeak, r.hrFft, r.valid, r.score, r.finger, r.meanV, ...
-            1000*r.acRms, r.specRatio, r.ibiCV, r.nBeats, r.fsEff, hrShow, r.reason);
+        pulse = movmean(vv, 5) - movmean(vv, 60);   % smooth noise, remove drift
+        pulse = pulse(fs+1:end-fs);                 % cut 1 second
+        tt    = tt(fs+1:end-fs);
 
-        tHist(end+1) = t(n); %#ok<AGROW>
-        validHist(end+1) = r.valid; %#ok<AGROW>
-        hrHist(end+1) = hrShow; %#ok<AGROW>
-
-        if isempty(r.tu)
-            r.tu = [t(n) - cfg.updateSec; t(n)];
-            r.y  = [0; 0];
-            r.pk = zeros(0,1);
-        end
-
-        if mod(numel(tHist), 10) == 0
-            bk.t = t(1:n); bk.v = v(1:n); bk.V0 = V0; %#ok<STRNU>
-            save([logName '_raw_backup.mat'], '-struct', 'bk');
-        end
-
-        newMask = r.tu > lastT;
-        histT = [histT; r.tu(newMask)];
-        histY = [histY; 1000*r.y(newMask)];
-        if any(newMask), lastT = r.tu(end); end
-        newPk = r.tu(r.pk) > lastPk;
-        pkT = [pkT; r.tu(r.pk(newPk))];
-        pkY = [pkY; 1000*r.y(r.pk(newPk))];
-        if any(newPk), lastPk = pkT(end); end
-
-        set(hSig,'XData',histT,'YData',histY);
-        set(hPk, 'XData',pkT,'YData',pkY);
-        set(hHR, 'XData',tHist,'YData',hrHist);
-        if get(hFollow,'Value')
-            xlim(ax1, [max(0, t(n) - cfg.viewSec), max(cfg.viewSec, t(n))]);
-            vis = histY(histT >= t(n) - cfg.viewSec);
-            if ~isempty(vis)
-                s = max(2, 6 * 1.4826 * median(abs(vis)));
-                ylim(ax1, [-s s]);
+        % find the beats
+        peaks = [];
+        threshold = 0.5 * std(pulse);
+        for i = 2:length(pulse)-1
+            if pulse(i) > pulse(i-1) && pulse(i) >= pulse(i+1) && pulse(i) > threshold
+                if isempty(peaks) || i - peaks(end) >= round(0.4*fs)
+                    peaks(end+1) = i;
+                end
             end
         end
-        if r.valid
-            title(ax1, sprintf('HR %.0f bpm | GOOD signal (quality %.0f/100)', r.hrPeak, r.score));
+
+        % heart rate + reliability check
+        hr = 0;  status = 'NOT RELIABLE';
+        if length(peaks) >= 6
+            gaps = diff(tt(peaks));
+            bpm = 60 / median(gaps);
+            variation = std(gaps) / mean(gaps);
+            if variation < 0.2 && bpm > 40 && bpm < 200
+                hr = bpm;  status = 'GOOD';
+            end
+        end
+
+ % Updating the plot
+        hrTimes(end+1) = t(end);  hrValues(end+1) = hr;
+        set(hPulse, 'XData', tt, 'YData', pulse);
+        set(hPeaks, 'XData', tt(peaks), 'YData', pulse(peaks));
+        set(hHR, 'XData', hrTimes, 'YData', hrValues);
+        xlim(ax1, [tt(1) tt(end)]);
+        if hr > 0
+            title(ax1, sprintf('HR %.0f bpm - GOOD', hr));
         else
-            title(ax1, ['No reliable reading: ' r.reason]);
+            title(ax1, 'No reliable reading yet');
         end
         drawnow;
+        fprintf(fid, '%.1f,%.1f,%s\n', t(end), hr, status);
     end
 end
 
-%% ---------------- Finish ----------------
-writeDigitalPin(ESP32, cfg.ledPin, 0);
+% Finish & Shut everything down
+writeDigitalPin(ESP32, 'D32', 0);    
 fclose(fid);
-t = t(1:n); v = v(1:n);
-if ishandle(fig)
-    set(hFollow,'Value',0);
-    xlim(ax1, [0 max(t(end), 1)]);
-    if ~isempty(histY)
-        s = max(2, 6 * 1.4826 * median(abs(histY)));
-        ylim(ax1, [-s s]);
-    end
-    drawnow;
-end
-save([logName '.mat'], 't', 'v', 'V0', 'cfg', 'tHist', 'hrHist', 'validHist');
-good = hrHist(hrHist > 0);
-fprintf('\nDone. %d of %d estimates passed the quality check (%.0f%%).\n', ...
-    numel(good), numel(tHist), 100*numel(good)/max(1,numel(tHist)));
-if ~isempty(good)
-    fprintf('Mean HR over good segments: %.1f bpm (SD %.1f)\n', mean(good), std(good));
-end
-fprintf('Saved %s.csv and %s.mat\n', logName, logName);
-
-%% =====================================================================
-function r = analyzeWindow(tw, vw, V0, cfg)
-r = struct('hrPeak',NaN,'hrFft',NaN,'score',0,'valid',false,'finger',false, ...
-    'meanV',mean(vw),'acRms',NaN,'specRatio',NaN,'ibiCV',NaN,'nBeats',0, ...
-    'fsEff',NaN,'reason','','tu',[],'y',[],'pk',[]);
-why = {};
-
-r.fsEff = (numel(tw)-1) / (tw(end)-tw(1));
-if r.fsEff < cfg.minFs,            why{end+1} = sprintf('sample rate low (%.0f Hz)', r.fsEff); end
-if max(diff(tw)) > cfg.maxGapSec,  why{end+1} = 'timing gaps'; end
-
-if mean(vw < cfg.adcLow | vw > cfg.adcHigh) > 0.01
-    why{end+1} = 'ADC near rails (adjust fixed resistor)';
-end
-
-r.finger = abs(mean(vw) - V0) / V0 > cfg.fingerFrac;
-if ~r.finger
-    why{end+1} = 'no finger detected';
-    r.reason = strjoin(why, '; ');
-    return
-end
-if ~isempty(why)
-    r.reason = strjoin(why, '; ');
-    return
-end
-
-[tw, iu] = unique(tw); vw = vw(iu);
-fs = cfg.fsOut;
-tu = (tw(1):1/fs:tw(end))';
-xu = interp1(tw, vw, tu, 'linear');
-y  = bandpass(xu, fs, cfg.bandHz);
-trim = round(1.0*fs);
-tu = tu(trim+1:end-trim); y = y(trim+1:end-trim);
-r.tu = tu; r.y = y;
-r.acRms = 1.4826 * median(abs(y));
-if max(abs(y)) > 8 * max(r.acRms, 1e-6)
-    why{end+1} = 'motion artifact (finger moved or lifted)';
-end
-if r.acRms < cfg.minACrms
-    why{end+1} = sprintf('pulse signal too weak (%.1f mV rms)', 1000*r.acRms);
-end
-
-N = numel(y);
-w = 0.5 - 0.5*cos(2*pi*(0:N-1)'/(N-1));
-nfft = 2^nextpow2(8*N);
-P = abs(fft(y.*w, nfft)).^2;
-f = (0:nfft-1)' * fs / nfft;
-inBand = f >= cfg.bandHz(1) & f <= cfg.bandHz(2);
-Pb = P(inBand); fb = f(inBand);
-[~, im] = max(Pb);
-f0 = fb(im);
-r.hrFft = 60*f0;
-near = abs(fb - f0) < 0.2 | abs(fb - 2*f0) < 0.2;
-r.specRatio = sum(Pb(near)) / sum(Pb);
-if r.specRatio < cfg.minSpec
-    why{end+1} = sprintf('noisy spectrum (%.2f)', r.specRatio);
-end
-
-r.pk = detectPeaks(y, fs, 0.30);
-r.nBeats = numel(r.pk);
-if r.nBeats >= 3
-    ibi = diff(tu(r.pk));
-    r.ibiCV  = std(ibi) / mean(ibi);
-    r.hrPeak = 60 / median(ibi);
-end
-if r.nBeats < cfg.minBeats
-    why{end+1} = sprintf('too few beats (%d)', r.nBeats);
-else
-    if r.ibiCV > cfg.maxIbiCV
-        why{end+1} = sprintf('irregular beats (CV %.2f), likely motion', r.ibiCV);
-    end
-    if abs(r.hrPeak - r.hrFft) > cfg.maxHrDiff
-        why{end+1} = sprintf('methods disagree (%.0f vs %.0f bpm)', r.hrPeak, r.hrFft);
-    end
-    if r.hrPeak < cfg.hrRange(1) || r.hrPeak > cfg.hrRange(2)
-        why{end+1} = 'HR outside plausible range';
-    end
-end
-
-if ~isnan(r.ibiCV)
-    sSpec = min(1, r.specRatio/0.6);
-    sReg  = max(0, 1 - r.ibiCV/0.3);
-    sAgr  = max(0, 1 - abs(r.hrPeak - r.hrFft)/10);
-    r.score = 100 * (sSpec*sReg*sAgr)^(1/3);
-end
-r.valid  = isempty(why);
-r.reason = strjoin(why, '; ');
-end
-
-function y = bandpass(x, fs, band)
-x = x(:) - mean(x);
-if exist('butter','file') == 2 && exist('filtfilt','file') == 2
-    [b, a] = butter(2, band/(fs/2), 'bandpass');
-    y = filtfilt(b, a, x);
-else
-    hp = x - movmean(x, round(fs/band(1)));
-    y  = movmean(hp, max(1, round(fs/(2*band(2)))));
-end
-end
-
-function pk = detectPeaks(y, fs, minDistSec)
-thr = 0.5 * 1.4826 * median(abs(y));
-minD = round(minDistSec*fs);
-pk = zeros(0,1);
-for i = 2:numel(y)-1
-    if y(i) > y(i-1) && y(i) >= y(i+1) && y(i) > thr
-        if isempty(pk) || i - pk(end) >= minD
-            pk(end+1,1) = i; %#ok<AGROW>
-        elseif y(i) > y(pk(end))
-            pk(end) = i;
-        end
-    end
-end
-end
+save(['hr_run_' stamp '.mat'], 't', 'v', 'hrTimes', 'hrValues');
+disp('Done. Saved the log and the raw data.');
